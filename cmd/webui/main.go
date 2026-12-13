@@ -1,13 +1,3 @@
-// Command camtron-web serves a browser dashboard for CamTRON.
-//
-// It reuses the same detection engine as the CamTRON CLI (see ../../camtron.go)
-// but drives it from a small HTTP + Server-Sent-Events API instead of the
-// terminal, so scans can be configured, watched live, and exported from a
-// browser.
-//
-// Build:  go build -o camtron-web ./cmd/webui
-// Run:    ./camtron-web            (defaults to :8787)
-//         ./camtron-web -addr :9000
 package main
 
 import (
@@ -35,6 +25,9 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
+
+	_ "github.com/K3ysTr0K3R/CamTRON/modules"
+	"github.com/K3ysTr0K3R/CamTRON/modules"
 )
 
 //go:embed frontend/*
@@ -42,12 +35,8 @@ var embeddedFrontend embed.FS
 
 const (
 	maxBodySize        = 2 << 20
-	maxExpandedTargets = 65536 // safety cap so a big CIDR can't accidentally lock up the demo server
+	maxExpandedTargets = 65536
 )
-
-// ---------------------------------------------------------------------------
-// Detection rules (identical rule set to the CLI, kept in sync by hand).
-// ---------------------------------------------------------------------------
 
 type Rule struct {
 	Brand         string
@@ -93,8 +82,8 @@ var rules = []Rule{
 	{"reecam", "/", "headers=`ReeCam IP Camera`", "", false},
 	{"tenda", "/", "title=`Tenda | login`", "", false},
 	{"tenda", "/", "title=`Tenda|login`", "", false},
-	{"tenda", "/", "title=`Tenda | 登录`", "", false},
-	{"tenda", "/", "title=`Tenda|登录`", "", false},
+	{"tenda", "/", "title=`Tenda | ç™»ĺ˝•`", "", false},
+	{"tenda", "/", "title=`Tenda|ç™»ĺ˝•`", "", false},
 	{"tenda", "/", "title=`Tenda | Web Master`", "", false},
 	{"tenda", "/", "title=`Tenda | Wireless Router`", "", false},
 	{"tenda", "/favicon.ico", "md5=`fa31b29eab2da688b11d8fafc5fc6b27`", "", true},
@@ -103,10 +92,6 @@ var rules = []Rule{
 	{"xiongmai", "/", "title=`NETSurveillance WEB`", "", false},
 	{"xiongmai", "/", "title=`NetSurveillance WEB`", "", false},
 }
-
-// ---------------------------------------------------------------------------
-// HTTP client + scan engine (ported from the CLI's camtron.go)
-// ---------------------------------------------------------------------------
 
 func newHTTPClient() *http.Client {
 	return &http.Client{
@@ -272,7 +257,7 @@ func (pc *pathCache) get(client *http.Client, url string, maxRetries int) (*http
 	return entry.resp, entry.body, entry.ok
 }
 
-func matchRules(client *http.Client, baseURL string, maxRetries int) []string {
+func matchRulesWithRoot(client *http.Client, baseURL string, maxRetries int) ([]string, *http.Response, []byte) {
 	cache := newPathCache()
 	var detected []string
 	var mu sync.Mutex
@@ -299,7 +284,10 @@ func matchRules(client *http.Client, baseURL string, maxRetries int) []string {
 		}(r)
 	}
 	wg.Wait()
-	return detected
+
+	rootURL := buildRuleURL(baseURL, "/")
+	rootResp, rootBody, _ := cache.get(client, rootURL, maxRetries)
+	return detected, rootResp, rootBody
 }
 
 func evaluateCondition(resp *http.Response, body []byte, rule Rule) bool {
@@ -401,8 +389,6 @@ func parsePorts(portStr string) []int {
 	return ports
 }
 
-// parseTargetsText splits free-form textarea input (newlines and/or commas,
-// with "#" comments) into a raw target list, then expands any CIDR ranges.
 func parseTargetsText(raw string) []string {
 	raw = strings.ReplaceAll(raw, ",", "\n")
 	var targets []string
@@ -418,14 +404,11 @@ func parseTargetsText(raw string) []string {
 	return expandCIDR(targets)
 }
 
-// ---------------------------------------------------------------------------
-// Scan session bookkeeping
-// ---------------------------------------------------------------------------
-
 type Finding struct {
-	Host      string   `json:"host"`
-	Brands    []string `json:"brands"`
-	Timestamp string   `json:"timestamp"`
+	Host      string          `json:"host"`
+	Brands    []string        `json:"brands"`
+	CVEs      []modules.Match `json:"cves,omitempty"`
+	Timestamp string          `json:"timestamp"`
 }
 
 type ScanSession struct {
@@ -434,6 +417,7 @@ type ScanSession struct {
 	Ports     []int
 	Threads   int
 	Retries   int
+	Vuln      bool
 	StartedAt time.Time
 
 	processed atomic.Int64
@@ -478,6 +462,26 @@ func newSessionID() string {
 	return hex.EncodeToString(b)
 }
 
+func runVulnModules(client *http.Client, baseURL string, brands []string,
+	rootResp *http.Response, rootBody []byte) []modules.Match {
+
+	ctx := &modules.ScanContext{
+		BaseURL:  baseURL,
+		Brands:   brands,
+		Client:   client,
+		RootResp: rootResp,
+		RootBody: rootBody,
+	}
+
+	var matches []modules.Match
+	for _, m := range modules.ForBrands(brands) {
+		if hit := m.Detect(ctx); hit != nil {
+			matches = append(matches, *hit)
+		}
+	}
+	return matches
+}
+
 func runScan(s *ScanSession, targets []string) {
 	client := newHTTPClient()
 	jobs := make(chan string, s.Threads*2)
@@ -498,15 +502,23 @@ func runScan(s *ScanSession, targets []string) {
 				if !isAlive(client, url) {
 					continue
 				}
-				brands := matchRules(client, url, s.Retries)
-				if len(brands) > 0 {
-					s.addFinding(Finding{
-						Host:      fmt.Sprintf("%s:%d", target, port),
-						Brands:    brands,
-						Timestamp: time.Now().Format("15:04:05"),
-					})
-					break
+				brands, rootResp, rootBody := matchRulesWithRoot(client, url, s.Retries)
+				if len(brands) == 0 {
+					continue
 				}
+
+				var cves []modules.Match
+				if s.Vuln {
+					cves = runVulnModules(client, url, brands, rootResp, rootBody)
+				}
+
+				s.addFinding(Finding{
+					Host:      fmt.Sprintf("%s:%d", target, port),
+					Brands:    brands,
+					CVEs:      cves,
+					Timestamp: time.Now().Format("15:04:05"),
+				})
+				break
 			}
 			s.processed.Add(1)
 		}
@@ -524,15 +536,12 @@ func runScan(s *ScanSession, targets []string) {
 	s.markDone()
 }
 
-// ---------------------------------------------------------------------------
-// HTTP handlers
-// ---------------------------------------------------------------------------
-
 type startScanRequest struct {
 	Targets string `json:"targets"`
 	Ports   string `json:"ports"`
 	Threads int    `json:"threads"`
 	Retries int    `json:"retries"`
+	Vuln    bool   `json:"vuln"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -583,6 +592,7 @@ func handleStartScan(w http.ResponseWriter, r *http.Request) {
 		Ports:     ports,
 		Threads:   threads,
 		Retries:   retries,
+		Vuln:      req.Vuln,
 		StartedAt: time.Now(),
 	}
 
@@ -597,6 +607,7 @@ func handleStartScan(w http.ResponseWriter, r *http.Request) {
 		"total":   session.Total,
 		"ports":   ports,
 		"threads": threads,
+		"vuln":    session.Vuln,
 	})
 }
 
@@ -641,7 +652,13 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			findings, foundTotal, processed, done, elapsed := session.snapshot(from)
 			from = foundTotal
 			for _, f := range findings {
-				send(map[string]any{"type": "found", "host": f.Host, "brands": f.Brands, "timestamp": f.Timestamp})
+				send(map[string]any{
+					"type":      "found",
+					"host":      f.Host,
+					"brands":    f.Brands,
+					"cves":      f.CVEs,
+					"timestamp": f.Timestamp,
+				})
 			}
 			send(map[string]any{
 				"type":      "progress",
@@ -697,9 +714,18 @@ func handleExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv")
 	w.Header().Set("Content-Disposition", "attachment; filename=camtron-results.csv")
 	cw := csv.NewWriter(w)
-	cw.Write([]string{"Target", "Brands", "Time"})
+	cw.Write([]string{"Target", "Brands", "CVEs", "Time"})
 	for _, f := range findings {
-		cw.Write([]string{f.Host, strings.Join(f.Brands, ", "), f.Timestamp})
+		cveIDs := make([]string, 0, len(f.CVEs))
+		for _, m := range f.CVEs {
+			cveIDs = append(cveIDs, m.CVE)
+		}
+		cw.Write([]string{
+			f.Host,
+			strings.Join(f.Brands, ", "),
+			strings.Join(cveIDs, ", "),
+			f.Timestamp,
+		})
 	}
 	cw.Flush()
 }

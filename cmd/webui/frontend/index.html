@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>CamTRON — Surveillance Device Reconnaissance</title>
+<title>CamTRON - Surveillance Device Reconnaissance</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -31,7 +31,6 @@
 
 <main class="layout">
 
-  <!-- Control panel -->
   <section class="panel config-panel" aria-label="Scan configuration">
     <h2 class="panel-title"><span class="idx">01</span> Targets</h2>
     <p class="panel-hint">One per line — IPs, CIDR ranges, hostnames, or URLs.</p>
@@ -67,6 +66,16 @@
       <span class="slider-value mono" id="retriesValue">3</span>
     </div>
 
+    <h2 class="panel-title"><span class="idx">04</span> CVE detection</h2>
+    <label class="toggle-row">
+      <input type="checkbox" id="vulnCheck" />
+      <span class="toggle-track"><span class="toggle-thumb"></span></span>
+      <span class="toggle-label">
+        <strong>Probe for known CVEs</strong>
+        <em>Read-only GET/POST/PUT probes against CVE-specific endpoints. Slower, more traffic per host.</em>
+      </span>
+    </label>
+
     <div class="auth-gate">
       <label class="checkbox">
         <input type="checkbox" id="authCheck" />
@@ -78,10 +87,9 @@
       <button id="startBtn" class="btn btn-primary" >Start scan</button>
       <button id="cancelBtn" class="btn btn-ghost" disabled>Stop</button>
     </div>
-    <p class="legal-note">For authorized security testing and asset discovery only. Scanning networks without permission may be illegal.</p>
+    <p class="legal-note">For authorized security testing and asset discovery only. Scanning networks without permission may be illegal. CVE probing sends additional read-only requests to the target.</p>
   </section>
 
-  <!-- Results -->
   <section class="results-col">
 
     <div class="stats-strip" aria-label="Scan statistics">
@@ -93,9 +101,19 @@
         <span class="stat-label">Scanned</span>
         <span class="stat-value mono" id="statScanned">0</span>
       </div>
-      <div class="stat stat-accent">
+      <div class="stat stat-accent stat-devices">
         <span class="stat-label">Devices found</span>
-        <span class="stat-value mono" id="statFound">0</span>
+        <div class="stat-value-row">
+          <span class="stat-value mono" id="statFound">0</span>
+          <span class="vuln-badge" id="vulnBadge" title="Vulnerabilities found">
+            <span class="vuln-badge-dot"></span>
+            <span id="vulnBadgeCount">0</span>
+          </span>
+        </div>
+      </div>
+      <div class="stat stat-cve" id="statCveWrap">
+        <span class="stat-label">CVEs</span>
+        <span class="stat-value mono" id="statCve">0</span>
       </div>
       <div class="stat">
         <span class="stat-label">Elapsed</span>
@@ -114,8 +132,27 @@
       <span class="progress-pct mono" id="progressPct">0%</span>
     </div>
 
+    <div class="vuln-panel" id="vulnPanel" hidden>
+      <div class="vuln-panel-head">
+        <div class="vuln-panel-title">
+          <span class="vuln-icon">⚠</span>
+          <h2>Vulnerabilities discovered</h2>
+          <span class="vuln-count-pill mono" id="vulnPanelCount">0</span>
+        </div>
+        <button class="vuln-panel-toggle" id="vulnPanelToggle" type="button" title="Collapse / expand">
+          <span id="vulnToggleGlyph">▾</span>
+        </button>
+      </div>
+      <div class="vuln-panel-body" id="vulnPanelBody">
+        <div class="vuln-empty" id="vulnEmpty">
+          No vulnerabilities yet — this panel will light up the moment one is found.
+        </div>
+        <div class="vuln-list" id="vulnList"></div>
+      </div>
+    </div>
+
     <div class="wall-header">
-      <h2 class="panel-title"><span class="idx">04</span> Monitor wall</h2>
+      <h2 class="panel-title"><span class="idx">05</span> Monitor wall</h2>
       <div class="export-row">
         <button class="btn btn-small" id="exportCsv" disabled>Export CSV</button>
         <button class="btn btn-small" id="exportJson" disabled>Export JSON</button>

@@ -9,6 +9,7 @@
     threadsValue: document.getElementById('threadsValue'),
     retriesRange: document.getElementById('retriesRange'),
     retriesValue: document.getElementById('retriesValue'),
+    vulnCheck: document.getElementById('vulnCheck'),
     authCheck: document.getElementById('authCheck'),
     startBtn: document.getElementById('startBtn'),
     cancelBtn: document.getElementById('cancelBtn'),
@@ -17,6 +18,8 @@
     statTotal: document.getElementById('statTotal'),
     statScanned: document.getElementById('statScanned'),
     statFound: document.getElementById('statFound'),
+    statCve: document.getElementById('statCve'),
+    statCveWrap: document.getElementById('statCveWrap'),
     statElapsed: document.getElementById('statElapsed'),
     statRate: document.getElementById('statRate'),
     progressFill: document.getElementById('progressFill'),
@@ -26,12 +29,21 @@
     terminalBody: document.getElementById('terminalBody'),
     exportCsv: document.getElementById('exportCsv'),
     exportJson: document.getElementById('exportJson'),
+    vulnBadge: document.getElementById('vulnBadge'),
+    vulnBadgeCount: document.getElementById('vulnBadgeCount'),
+    vulnPanel: document.getElementById('vulnPanel'),
+    vulnPanelCount: document.getElementById('vulnPanelCount'),
+    vulnPanelBody: document.getElementById('vulnPanelBody'),
+    vulnList: document.getElementById('vulnList'),
+    vulnEmpty: document.getElementById('vulnEmpty'),
+    vulnPanelToggle: document.getElementById('vulnPanelToggle'),
+    vulnToggleGlyph: document.getElementById('vulnToggleGlyph'),
   };
 
   let currentScanId = null;
   let eventSource = null;
-
-  // ---- targets ----
+  let cveTotal = 0;
+  let vulnPanelCollapsed = false;
 
   function countTargetLines() {
     const raw = els.targetsInput.value;
@@ -57,8 +69,6 @@
     refreshStartEnabled();
   });
 
-  // ---- ports ----
-
   els.portChips.addEventListener('click', (e) => {
     const chip = e.target.closest('.chip');
     if (!chip) return;
@@ -72,12 +82,14 @@
     return all.join(',') || '80';
   }
 
-  // ---- sliders ----
-
   els.threadsRange.addEventListener('input', () => els.threadsValue.textContent = els.threadsRange.value);
   els.retriesRange.addEventListener('input', () => els.retriesValue.textContent = els.retriesRange.value);
 
-  // ---- terminal + wall helpers ----
+  els.vulnPanelToggle.addEventListener('click', () => {
+    vulnPanelCollapsed = !vulnPanelCollapsed;
+    els.vulnPanelBody.hidden = vulnPanelCollapsed;
+    els.vulnToggleGlyph.textContent = vulnPanelCollapsed ? '▸' : '▾';
+  });
 
   function logLine(html, cls) {
     const div = document.createElement('div');
@@ -88,7 +100,6 @@
   }
 
   function tileGlyphFor(brands) {
-    // purely decorative glyph, no real imagery
     return '▣';
   }
 
@@ -96,7 +107,20 @@
     els.wallEmpty.style.display = 'none';
     const tile = document.createElement('div');
     tile.className = 'monitor-tile';
-    const badges = finding.brands.map(b => `<span class="brand-badge">${escapeHtml(b)}</span>`).join('');
+
+    const brands = (finding.brands || []).map(b => `<span class="brand-badge">${escapeHtml(b)}</span>`).join('');
+
+    let cveBlock = '';
+    if (finding.cves && finding.cves.length) {
+      tile.classList.add('has-cve');
+      const cveBadges = finding.cves.map(m => `
+        <span class="cve-badge sev-${escapeHtml(m.severity)}" title="${escapeHtml(m.evidence)}">
+          ${escapeHtml(m.cve)}
+        </span>
+      `).join('');
+      cveBlock = `<div class="tile-cves">${cveBadges}</div>`;
+    }
+
     tile.innerHTML = `
       <div class="tile-top">
         <span class="tile-rec"><span class="tile-rec-dot"></span>LIVE</span>
@@ -105,11 +129,12 @@
       <div class="tile-body">
         <div class="tile-glyph">${tileGlyphFor(finding.brands)}</div>
         <div class="tile-host">${escapeHtml(finding.host)}</div>
-        <div class="tile-brands">${badges}</div>
+        <div class="tile-brands">${brands}</div>
+        ${cveBlock}
       </div>
       <div class="tile-bottom">
         <span>HTTP</span>
-        <span>DETECTED</span>
+        <span>${finding.cves && finding.cves.length ? 'VULNERABLE' : 'DETECTED'}</span>
       </div>
     `;
     els.monitorWall.prepend(tile);
@@ -119,7 +144,47 @@
     return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
   }
 
-  // ---- scan lifecycle ----
+  function flashVulnCounter() {
+    els.statCveWrap.classList.remove('flash');
+    void els.statCveWrap.offsetWidth;
+    els.statCveWrap.classList.add('flash');
+    if (!els.vulnPanel.hidden) {
+      els.vulnPanel.classList.remove('flash');
+      void els.vulnPanel.offsetWidth;
+      els.vulnPanel.classList.add('flash');
+    }
+  }
+
+  function addVulnEntry(host, match, timestamp) {
+    els.vulnEmpty.style.display = 'none';
+    const row = document.createElement('div');
+    row.className = `vuln-row sev-${escapeHtml(match.severity)}`;
+    row.innerHTML = `
+      <span class="vuln-row-dot"></span>
+      <span class="vuln-row-time mono">${escapeHtml(timestamp)}</span>
+      <span class="vuln-row-cve mono">${escapeHtml(match.cve)}</span>
+      <span class="vuln-row-sev">${escapeHtml(match.severity)}</span>
+      <span class="vuln-row-host mono">${escapeHtml(host)}</span>
+      <span class="vuln-row-evidence">${escapeHtml(match.evidence)}</span>
+    `;
+    els.vulnList.prepend(row);
+  }
+
+  function bumpVulnCount() {
+    els.vulnBadgeCount.textContent = cveTotal;
+    els.vulnPanelCount.textContent = cveTotal;
+    els.statCve.textContent = cveTotal;
+    els.statCveWrap.classList.toggle('is-active', cveTotal > 0);
+    els.vulnBadge.classList.toggle('active', cveTotal > 0);
+    flashVulnCounter();
+  }
+
+  function showVulnPanel() {
+    if (els.vulnPanel.hidden) {
+      els.vulnPanel.hidden = false;
+      els.vulnPanelBody.hidden = vulnPanelCollapsed;
+    }
+  }
 
   function setStatus(state, label) {
     els.statusPill.dataset.state = state;
@@ -134,10 +199,20 @@
     els.progressPct.textContent = '0%';
     els.statScanned.textContent = '0';
     els.statFound.textContent = '0';
+    els.statCve.textContent = '0';
     els.statElapsed.textContent = '0.0s';
     els.statRate.textContent = '0/s';
     els.exportCsv.disabled = true;
     els.exportJson.disabled = true;
+    els.statCveWrap.classList.remove('is-active');
+    els.vulnBadge.classList.remove('active');
+    els.vulnBadgeCount.textContent = '0';
+    els.vulnPanelCount.textContent = '0';
+    els.vulnPanel.hidden = true;
+    els.vulnPanelBody.hidden = vulnPanelCollapsed;
+    els.vulnList.innerHTML = '';
+    els.vulnEmpty.style.display = '';
+    cveTotal = 0;
   }
 
   async function startScan() {
@@ -145,15 +220,16 @@
     const ports = getPorts();
     const threads = parseInt(els.threadsRange.value, 10);
     const retries = parseInt(els.retriesRange.value, 10);
+    const vuln = els.vulnCheck.checked;
 
-    logLine(`Submitting scan · ports ${escapeHtml(ports)} · concurrency ${threads} · retries ${retries}`);
+    logLine(`Submitting scan · ports ${escapeHtml(ports)} · concurrency ${threads} · retries ${retries} · CVE ${vuln ? 'on' : 'off'}`);
 
     let res;
     try {
       res = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targets: els.targetsInput.value, ports, threads, retries }),
+        body: JSON.stringify({ targets: els.targetsInput.value, ports, threads, retries, vuln }),
       });
     } catch (err) {
       logLine(`Failed to reach server: ${escapeHtml(String(err))}`, 'line-done');
@@ -170,7 +246,7 @@
     currentScanId = data.id;
     els.statTotal.textContent = data.total;
 
-    setStatus('scanning', 'SCANNING');
+    setStatus('scanning', vuln ? 'SCANNING + CVE' : 'SCANNING');
     els.startBtn.disabled = true;
     els.cancelBtn.disabled = false;
 
@@ -188,10 +264,27 @@
 
       if (msg.type === 'found') {
         addMonitorTile(msg);
+        const cves = msg.cves || [];
+        if (cves.length > 0) {
+          cveTotal += cves.length;
+          bumpVulnCount();
+          showVulnPanel();
+          for (const m of cves) {
+            addVulnEntry(msg.host, m, msg.timestamp);
+          }
+        }
+
         logLine(
-          `[${escapeHtml(msg.timestamp)}] <span class="host">${escapeHtml(msg.host)}</span> :: <span class="brands">${escapeHtml(msg.brands.join(', '))}</span>`,
+          `[${escapeHtml(msg.timestamp)}] <span class="host">${escapeHtml(msg.host)}</span> :: <span class="brands">${escapeHtml((msg.brands || []).join(', '))}</span>`,
           'line-found'
         );
+
+        for (const m of cves) {
+          logLine(
+            `[${escapeHtml(msg.timestamp)}] <span class="cve-id">${escapeHtml(m.cve)}</span> <span class="cve-sev">${escapeHtml(m.severity)}</span> · <span class="cve-ev">${escapeHtml(m.evidence)}</span>`,
+            'line-cve'
+          );
+        }
       }
 
       if (msg.type === 'progress' || msg.type === 'done') {
@@ -210,15 +303,16 @@
         els.statRate.textContent = msg.rate.toFixed(1) + '/s';
         els.exportCsv.disabled = msg.found === 0;
         els.exportJson.disabled = msg.found === 0;
-        logLine(`Scan completed: ${msg.found} device(s) from ${msg.total} targets in ${msg.elapsed.toFixed(2)}s (${msg.rate.toFixed(1)}/s)`, 'line-done');
+        logLine(
+          `Scan completed: ${msg.found} device(s), ${cveTotal} CVE(s) from ${msg.total} targets in ${msg.elapsed.toFixed(2)}s (${msg.rate.toFixed(1)}/s)`,
+          'line-done'
+        );
         eventSource.close();
         refreshStartEnabled();
       }
     };
 
     eventSource.onerror = () => {
-      // Browser auto-retries; if the scan is actually done the server has
-      // already closed the stream, so treat repeated errors as a hard stop.
     };
   }
 

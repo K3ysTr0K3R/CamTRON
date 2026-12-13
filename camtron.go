@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,9 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"golang.org/x/net/html"
 	"gopkg.in/yaml.v3"
+
+	"github.com/K3ysTr0K3R/CamTRON/brute"
+	"github.com/K3ysTr0K3R/CamTRON/modules"
 )
 
 const maxBodySize = 2 << 20
@@ -41,6 +45,9 @@ var (
 		BorderStyle(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("6")).
 		Padding(0, 2)
+
+	stderrMu    sync.Mutex
+	bruteActive atomic.Bool
 )
 
 type Rule struct {
@@ -101,6 +108,8 @@ var defaultRules = []Rule{
 type scanResult struct {
 	host   string
 	brands []string
+	cves   []modules.Match
+	brute  []brute.Result
 }
 
 type pathCache struct {
@@ -191,20 +200,53 @@ func fetchWithRetry(client *http.Client, url string, maxRetries int) (*http.Resp
 		}
 		lastErr = err
 		if attempt < maxRetries {
-			sleep := time.Duration(1<<uint(attempt)) * 100 * time.Millisecond
-			time.Sleep(sleep)
+			time.Sleep(time.Duration(1<<uint(attempt)) * 100 * time.Millisecond)
 		}
 	}
 	return nil, nil, lastErr
 }
 
-func isPortOpen(host string, port int, timeout time.Duration) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), timeout)
-	if err != nil {
-		return false
+func scanPortsFast(host string, ports []int, timeout time.Duration, concurrency int) []int {
+	if len(ports) == 0 {
+		return nil
 	}
-	conn.Close()
-	return true
+	if concurrency <= 0 {
+		concurrency = 200
+	}
+	if concurrency > len(ports) {
+		concurrency = len(ports)
+	}
+
+	jobs := make(chan int, concurrency*2)
+	var open []int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for port := range jobs {
+				conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), timeout)
+				if err != nil {
+					continue
+				}
+				conn.Close()
+				mu.Lock()
+				open = append(open, port)
+				mu.Unlock()
+			}
+		}()
+	}
+
+	for _, p := range ports {
+		jobs <- p
+	}
+	close(jobs)
+	wg.Wait()
+
+	sort.Ints(open)
+	return open
 }
 
 func isAlive(client *http.Client, url string) bool {
@@ -223,20 +265,7 @@ func isAlive(client *http.Client, url string) bool {
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-
 	return true
-}
-
-func normalizeURL(target string) string {
-	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
-		return target
-	}
-	return "http://" + target
-}
-
-func displayHost(u string) string {
-	u = strings.TrimPrefix(u, "http://")
-	return strings.TrimPrefix(u, "https://")
 }
 
 func buildRuleURL(base, path string) string {
@@ -253,8 +282,7 @@ func expandCIDR(targets []string) []string {
 			out = append(out, t)
 			continue
 		}
-		ips := cidrToHosts(t)
-		out = append(out, ips...)
+		out = append(out, cidrToHosts(t)...)
 	}
 	return out
 }
@@ -264,13 +292,11 @@ func cidrToHosts(cidr string) []string {
 	if err != nil {
 		return nil
 	}
-
 	ones, bits := ipnet.Mask.Size()
 	var all []string
 	for ip := ipnet.IP.Mask(ipnet.Mask); ipnet.Contains(ip); incIP(ip) {
 		all = append(all, ip.String())
 	}
-
 	if (bits-ones) > 1 && len(all) > 2 {
 		return all[1 : len(all)-1]
 	}
@@ -286,34 +312,185 @@ func incIP(ip net.IP) {
 	}
 }
 
-func scanTarget(client *http.Client, target string, ports []int, maxRetries int) scanResult {
-	baseHost := target
-
-	for _, port := range ports {
-		if !isPortOpen(baseHost, port, 1*time.Second) {
-			continue
+func scanTarget(client *http.Client, target string, ports []int, maxRetries int, vuln bool, bruteCfg *brute.Config) scanResult {
+	scanPorts := ports
+	if bruteCfg != nil {
+		portSet := make(map[int]bool, len(ports))
+		for _, p := range ports {
+			portSet[p] = true
 		}
+		if bruteCfg.ONVIFEnabled {
+			src := bruteCfg.ONVIFPorts
+			if len(src) == 0 {
+				src = brute.DefaultONVIFPorts
+			}
+			for _, p := range src {
+				portSet[p] = true
+			}
+		}
+		if bruteCfg.RTSPEnabled {
+			src := bruteCfg.RTSPPorts
+			if len(src) == 0 {
+				src = brute.DefaultRTSPPorts
+			}
+			for _, p := range src {
+				portSet[p] = true
+			}
+		}
+		scanPorts = make([]int, 0, len(portSet))
+		for p := range portSet {
+			scanPorts = append(scanPorts, p)
+		}
+		sort.Ints(scanPorts)
+	}
 
-		url := fmt.Sprintf("http://%s:%d", baseHost, port)
+	statusPortScan(target, scanPorts)
+	openPorts := scanPortsFast(target, scanPorts, 500*time.Millisecond, 200)
+	if len(openPorts) == 0 {
+		return scanResult{}
+	}
+
+	stderrMu.Lock()
+	fmt.Fprintf(os.Stderr, "\r\033[K  %s %s open ports: %v\n",
+		cyan.Render("→"), yellow.Render(target), openPorts)
+	stderrMu.Unlock()
+
+	var foundHost string
+	var foundBrands []string
+	var foundResp *http.Response
+	var foundBody []byte
+	var foundURL string
+
+	for _, port := range openPorts {
+		url := fmt.Sprintf("http://%s:%d", target, port)
 		if !isAlive(client, url) {
 			continue
 		}
-
-		brands := matchRules(client, url, maxRetries)
+		brands, rootResp, rootBody := matchRulesWithRoot(client, url, maxRetries)
 		if len(brands) > 0 {
-			return scanResult{host: fmt.Sprintf("%s:%d", baseHost, port), brands: brands}
+			foundHost = fmt.Sprintf("%s:%d", target, port)
+			foundBrands = brands
+			foundResp = rootResp
+			foundBody = rootBody
+			foundURL = url
+			break
 		}
 	}
-	return scanResult{}
+
+	result := scanResult{}
+	if foundHost != "" {
+		result.host = foundHost
+		result.brands = foundBrands
+		if vuln {
+			result.cves = runVulnModules(client, foundURL, foundBrands, foundResp, foundBody)
+		}
+	}
+
+	if bruteCfg != nil {
+		cfg := *bruteCfg
+		cfg.Host = target
+
+		openSet := make(map[int]bool, len(openPorts))
+		for _, p := range openPorts {
+			openSet[p] = true
+		}
+
+		var onvifPorts []int
+		sourceONVIF := cfg.ONVIFPorts
+		if len(sourceONVIF) == 0 {
+			sourceONVIF = brute.DefaultONVIFPorts
+		}
+		for _, p := range sourceONVIF {
+			if openSet[p] {
+				onvifPorts = append(onvifPorts, p)
+			}
+		}
+		if len(onvifPorts) > 0 {
+			cfg.ONVIFPorts = onvifPorts
+		} else {
+			cfg.ONVIFEnabled = false
+		}
+
+		var rtspPorts []int
+		sourceRTSP := cfg.RTSPPorts
+		if len(sourceRTSP) == 0 {
+			sourceRTSP = brute.DefaultRTSPPorts
+		}
+		for _, p := range sourceRTSP {
+			if openSet[p] {
+				rtspPorts = append(rtspPorts, p)
+			}
+		}
+		if len(rtspPorts) > 0 {
+			cfg.RTSPPorts = rtspPorts
+		} else {
+			cfg.RTSPEnabled = false
+		}
+
+		if cfg.ONVIFEnabled || cfg.RTSPEnabled {
+			cfg.OnProgress = func(protocol string, completed, total int, msg string) {
+				if total <= 0 {
+					return
+				}
+				bruteActive.Store(true)
+				pct := float64(completed) / float64(total)
+				if pct > 1 {
+					pct = 1
+				}
+				barWidth := 40
+				filled := int(pct * float64(barWidth))
+				bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
+				stderrMu.Lock()
+				fmt.Fprintf(os.Stderr, "\r\033[K  %s %s %s %s %s",
+					cyan.Render("→"),
+					purple.Render(protocol),
+					green.Render(bar),
+					faint.Render(fmt.Sprintf("%d/%d", completed, total)),
+					faint.Render(msg))
+				stderrMu.Unlock()
+			}
+			result.brute = brute.Run(context.Background(), cfg)
+			bruteActive.Store(false)
+			stderrMu.Lock()
+			fmt.Fprint(os.Stderr, "\r\033[K")
+			stderrMu.Unlock()
+			if result.host == "" && len(result.brute) > 0 {
+				result.host = fmt.Sprintf("%s:%d", target, result.brute[0].Port)
+			}
+		}
+	}
+
+	return result
+}
+
+func runVulnModules(client *http.Client, baseURL string, brands []string,
+	rootResp *http.Response, rootBody []byte) []modules.Match {
+	ctx := &modules.ScanContext{
+		BaseURL:  baseURL,
+		Brands:   brands,
+		Client:   client,
+		RootResp: rootResp,
+		RootBody: rootBody,
+	}
+	var matches []modules.Match
+	for _, m := range modules.ForBrands(brands) {
+		if hit := m.Detect(ctx); hit != nil {
+			matches = append(matches, *hit)
+		}
+	}
+	return matches
 }
 
 func matchRules(client *http.Client, baseURL string, maxRetries int) []string {
-	cache := newPathCache()
+	brands, _, _ := matchRulesWithRoot(client, baseURL, maxRetries)
+	return brands
+}
 
+func matchRulesWithRoot(client *http.Client, baseURL string, maxRetries int) ([]string, *http.Response, []byte) {
+	cache := newPathCache()
 	var detected []string
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-
 	sem := make(chan struct{}, 5)
 
 	for _, r := range rules {
@@ -331,7 +508,6 @@ func matchRules(client *http.Client, baseURL string, maxRetries int) []string {
 			if !evaluateCondition(resp, body, r) {
 				return
 			}
-
 			mu.Lock()
 			if !slices.Contains(detected, r.Brand) {
 				detected = append(detected, r.Brand)
@@ -339,9 +515,11 @@ func matchRules(client *http.Client, baseURL string, maxRetries int) []string {
 			mu.Unlock()
 		}(r)
 	}
-
 	wg.Wait()
-	return detected
+
+	rootURL := buildRuleURL(baseURL, "/")
+	rootResp, rootBody, _ := cache.get(client, rootURL, maxRetries)
+	return detected, rootResp, rootBody
 }
 
 func evaluateCondition(resp *http.Response, body []byte, rule Rule) bool {
@@ -361,7 +539,6 @@ func checkCondition(resp *http.Response, body []byte, cond string, caseSensitive
 	if len(parts) != 2 {
 		return false
 	}
-
 	key := strings.TrimSpace(parts[0])
 	val := normalize(strings.Trim(parts[1], "` "), caseSensitive)
 
@@ -438,7 +615,6 @@ func loadTargetsFromFile(path string) ([]string, error) {
 		defer file.Close()
 		f = file
 	}
-
 	var targets []string
 	s := bufio.NewScanner(f)
 	for s.Scan() {
@@ -460,8 +636,7 @@ func loadRules(path string) ([]Rule, error) {
 	var cfg struct {
 		Rules []Rule `yaml:"rules"`
 	}
-	err = yaml.Unmarshal(data, &cfg)
-	if err != nil {
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, err
 	}
 	return cfg.Rules, nil
@@ -471,12 +646,33 @@ func parsePorts(portStr string) []int {
 	if portStr == "" {
 		return []int{80}
 	}
-	parts := strings.Split(portStr, ",")
-	ports := make([]int, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if port, err := strconv.Atoi(p); err == nil && port > 0 && port < 65536 {
-			ports = append(ports, port)
+	var ports []int
+	seen := map[int]bool{}
+	for _, part := range strings.Split(portStr, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if strings.Contains(part, "-") {
+			bounds := strings.SplitN(part, "-", 2)
+			start, err1 := strconv.Atoi(strings.TrimSpace(bounds[0]))
+			end, err2 := strconv.Atoi(strings.TrimSpace(bounds[1]))
+			if err1 != nil || err2 != nil || start < 1 || end > 65535 || start > end {
+				continue
+			}
+			for p := start; p <= end; p++ {
+				if !seen[p] {
+					seen[p] = true
+					ports = append(ports, p)
+				}
+			}
+		} else {
+			if p, err := strconv.Atoi(part); err == nil && p > 0 && p < 65536 {
+				if !seen[p] {
+					seen[p] = true
+					ports = append(ports, p)
+				}
+			}
 		}
 	}
 	if len(ports) == 0 {
@@ -485,9 +681,49 @@ func parsePorts(portStr string) []int {
 	return ports
 }
 
+func loadLinesFromFile(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var lines []string
+	s := bufio.NewScanner(f)
+	for s.Scan() {
+		if line := strings.TrimSpace(s.Text()); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines, s.Err()
+}
+
+func buildBruteConfig(host string, users, passes []string, onvifOnly, rtspOnly bool,
+	threads int, timeout, delay time.Duration,
+	onvifPorts, rtspPorts []int) *brute.Config {
+	cfg := &brute.Config{
+		Host:         host,
+		Usernames:    users,
+		Passwords:    passes,
+		Threads:      threads,
+		Timeout:      timeout,
+		Delay:        delay,
+		ONVIFEnabled: !rtspOnly,
+		RTSPEnabled:  !onvifOnly,
+	}
+	if len(onvifPorts) > 0 {
+		cfg.ONVIFPorts = onvifPorts
+	}
+	if len(rtspPorts) > 0 {
+		cfg.RTSPPorts = rtspPorts
+	}
+	return cfg
+}
+
 type Result struct {
-	Target string   `json:"target"`
-	Brands []string `json:"brands"`
+	Target string         `json:"target"`
+	Brands []string       `json:"brands"`
+	CVEs   []modules.Match `json:"cves,omitempty"`
+	Brute  []brute.Result `json:"brute,omitempty"`
 }
 
 type OutputWriter interface {
@@ -501,18 +737,33 @@ type CSVWriter struct {
 
 func NewCSVWriter(w io.Writer) *CSVWriter {
 	cw := csv.NewWriter(w)
-	cw.Write([]string{"Target", "Brands"})
+	cw.Write([]string{"Target", "Brands", "CVEs", "Brute"})
 	cw.Flush()
 	return &CSVWriter{w: cw}
 }
 
 func (c *CSVWriter) Write(result Result) error {
-	return c.w.Write([]string{result.Target, strings.Join(result.Brands, ", ")})
+	cves := make([]string, 0, len(result.CVEs))
+	for _, m := range result.CVEs {
+		cves = append(cves, m.CVE)
+	}
+	bruteStrs := make([]string, 0, len(result.Brute))
+	for _, b := range result.Brute {
+		s := fmt.Sprintf("%s:%s:%s@%d", b.Protocol, b.Username, b.Password, b.Port)
+		if b.Path != "" {
+			s += b.Path
+		}
+		bruteStrs = append(bruteStrs, s)
+	}
+	return c.w.Write([]string{
+		result.Target,
+		strings.Join(result.Brands, ", "),
+		strings.Join(cves, ", "),
+		strings.Join(bruteStrs, ";"),
+	})
 }
 
-func (c *CSVWriter) Flush() {
-	c.w.Flush()
-}
+func (c *CSVWriter) Flush() { c.w.Flush() }
 
 type JSONWriter struct {
 	enc *json.Encoder
@@ -522,25 +773,19 @@ func NewJSONWriter(w io.Writer) *JSONWriter {
 	return &JSONWriter{enc: json.NewEncoder(w)}
 }
 
-func (j *JSONWriter) Write(result Result) error {
-	return j.enc.Encode(result)
-}
-
-func (j *JSONWriter) Flush() {}
+func (j *JSONWriter) Write(result Result) error { return j.enc.Encode(result) }
+func (j *JSONWriter) Flush()                    {}
 
 func formatHostWithColors(host string) string {
 	lastColon := strings.LastIndex(host, ":")
 	if lastColon == -1 {
 		return yellow.Render(host)
 	}
-	ipPart := host[:lastColon]
-	portPart := host[lastColon+1:]
-	return yellow.Render(ipPart) + green.Render(":") + cyan.Render(portPart)
+	return yellow.Render(host[:lastColon]) + green.Render(":") + cyan.Render(host[lastColon+1:])
 }
 
 func parseTargets(urlFlag, ipFlag, fileFlag string) ([]string, error) {
 	var targets []string
-
 	if urlFlag != "" {
 		targets = append(targets, urlFlag)
 	}
@@ -554,33 +799,45 @@ func parseTargets(urlFlag, ipFlag, fileFlag string) ([]string, error) {
 		}
 		targets = append(targets, loaded...)
 	}
-
 	return expandCIDR(targets), nil
 }
 
 func startProgressTicker(bar progress.Model, total int, processed, found *atomic.Int64) chan struct{} {
 	done := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(150 * time.Millisecond)
+		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
+		frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+		i := 0
 		for {
 			select {
 			case <-done:
 				return
 			case <-ticker.C:
+				if bruteActive.Load() {
+					continue
+				}
 				p := processed.Load()
 				f := found.Load()
 				pct := float64(p) / float64(total)
-				fmt.Fprintf(os.Stderr, "\r\033[K  %s %s",
+				spin := frames[i%len(frames)]
+				i++
+				stderrMu.Lock()
+				fmt.Fprintf(os.Stderr, "\r\033[K  %s %s %s",
+					cyan.Render(spin),
 					bar.ViewAs(pct),
 					faint.Render(fmt.Sprintf("%d/%d | found: %d", p, total, f)))
+				stderrMu.Unlock()
 			}
 		}
 	}()
 	return done
 }
 
-func runWorkers(client *http.Client, targets []string, threads int, ports []int, maxRetries int, writer OutputWriter, processed, found *atomic.Int64) {
+func runWorkers(client *http.Client, targets []string, threads int, ports []int,
+	maxRetries int, vuln bool, bruteCfg *brute.Config,
+	writer OutputWriter, processed, found *atomic.Int64) {
+
 	jobs := make(chan string, threads*2)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -590,7 +847,7 @@ func runWorkers(client *http.Client, targets []string, threads int, ports []int,
 		go func() {
 			defer wg.Done()
 			for target := range jobs {
-				handleTarget(client, target, ports, maxRetries, writer, &mu, found)
+				handleTarget(client, target, ports, maxRetries, vuln, bruteCfg, writer, &mu, found)
 				processed.Add(1)
 			}
 		}()
@@ -603,26 +860,73 @@ func runWorkers(client *http.Client, targets []string, threads int, ports []int,
 	wg.Wait()
 }
 
-func handleTarget(client *http.Client, target string, ports []int, maxRetries int, writer OutputWriter, mu *sync.Mutex, found *atomic.Int64) {
-	result := scanTarget(client, target, ports, maxRetries)
+func statusPortScan(target string, ports []int) {
+	portStr := ""
+	if len(ports) <= 20 {
+		parts := make([]string, len(ports))
+		for i, p := range ports {
+			parts[i] = strconv.Itoa(p)
+		}
+		portStr = "[" + strings.Join(parts, ",") + "]"
+	} else {
+		portStr = fmt.Sprintf("(%d ports)", len(ports))
+	}
+	stderrMu.Lock()
+	fmt.Fprintf(os.Stderr, "\r\033[K  %s port scanning %s %s\n",
+		cyan.Render("→"),
+		yellow.Render(target),
+		portStr)
+	stderrMu.Unlock()
+}
+
+func handleTarget(client *http.Client, target string, ports []int, maxRetries int,
+	vuln bool, bruteCfg *brute.Config, writer OutputWriter,
+	mu *sync.Mutex, found *atomic.Int64) {
+
+	result := scanTarget(client, target, ports, maxRetries, vuln, bruteCfg)
 	if result.host == "" {
 		return
 	}
-
 	found.Add(1)
 
 	mu.Lock()
 	defer mu.Unlock()
 
+	stderrMu.Lock()
 	fmt.Fprint(os.Stderr, "\r\033[K")
-	coloredHost := formatHostWithColors(result.host)
+	stderrMu.Unlock()
+
 	fmt.Fprintf(os.Stdout, "%s %s %s\n",
 		green.Render("[+]"),
-		coloredHost,
+		formatHostWithColors(result.host),
 		purple.Render(strings.Join(result.brands, ", ")))
 
+	for _, m := range result.cves {
+		fmt.Fprintf(os.Stdout, "    %s %s %s\n",
+			red.Render("[CVE]"),
+			red.Render(m.CVE),
+			faint.Render(fmt.Sprintf("(%s, %s) — %s", m.Severity, m.Confidence, m.Evidence)))
+	}
+
+	for _, b := range result.brute {
+		loc := fmt.Sprintf("%s:%d", b.Host, b.Port)
+		if b.Path != "" {
+			loc += b.Path
+		}
+		fmt.Fprintf(os.Stdout, "    %s %s %s %s\n",
+			cyan.Render("[BRUTE]"),
+			purple.Render(b.Protocol),
+			green.Render(b.Username+":"+b.Password),
+			faint.Render("@"+loc))
+	}
+
 	if writer != nil {
-		writer.Write(Result{Target: result.host, Brands: result.brands})
+		writer.Write(Result{
+			Target: result.host,
+			Brands: result.brands,
+			CVEs:   result.cves,
+			Brute:  result.brute,
+		})
 		writer.Flush()
 	}
 }
@@ -648,9 +952,24 @@ func main() {
 	outputFlag := flag.String("o", "", "Output file (CSV or JSON, depending on -json)")
 	appendFlag := flag.Bool("append", false, "Append to output file instead of overwrite")
 	rulesFlag := flag.String("rules", "", "Path to YAML rules file (optional)")
-	portsFlag := flag.String("p", "80", "Comma-separated ports to scan (e.g., 80,443,8080)")
+	portsFlag := flag.String("p", "80", "Ports to scan (e.g. 80,443,1-1000,8000-9000)")
 	retriesFlag := flag.Int("retries", 3, "Number of retries for HTTP requests")
 	jsonFlag := flag.Bool("json", false, "Output in JSONL format instead of CSV")
+	vulnFlag := flag.Bool("vuln", false, "Enable CVE vulnerability detection")
+
+	bruteFlag := flag.Bool("brute", false, "Enable ONVIF/RTSP brute-force after fingerprinting")
+	bruteONVIF := flag.Bool("brute-onvif", false, "ONVIF brute-force only")
+	bruteRTSP := flag.Bool("brute-rtsp", false, "RTSP brute-force only")
+	bruteUser := flag.String("brute-user", "", "Comma-separated usernames")
+	brutePass := flag.String("brute-pass", "", "Comma-separated passwords")
+	bruteUserFile := flag.String("brute-userfile", "", "File with usernames (one per line)")
+	brutePassFile := flag.String("brute-passfile", "", "File with passwords (one per line)")
+	bruteThreads := flag.Int("brute-threads", 8, "Brute-force threads per target")
+	bruteDelay := flag.Duration("brute-delay", 0, "Delay between brute-force attempts")
+	bruteTimeout := flag.Duration("brute-timeout", 5*time.Second, "Per-attempt brute-force timeout")
+	bruteONVIFPorts := flag.String("brute-onvif-ports", "", "Comma-separated ONVIF ports (default: built-in)")
+	bruteRTSPPorts := flag.String("brute-rtsp-ports", "", "Comma-separated RTSP ports (default: built-in)")
+
 	flag.Parse()
 
 	var err error
@@ -661,7 +980,6 @@ func main() {
 	}
 
 	ports := parsePorts(*portsFlag)
-
 	targets, err := parseTargets(*urlFlag, *ipFlag, *fileFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, red.Render(fmt.Sprintf("Error: %v", err)))
@@ -673,8 +991,54 @@ func main() {
 		return
 	}
 
+	var bruteCfg *brute.Config
+	if *bruteFlag || *bruteONVIF || *bruteRTSP {
+		var users, passes []string
+		if *bruteUser != "" {
+			users = strings.Split(*bruteUser, ",")
+		} else if *bruteUserFile != "" {
+			users, err = loadLinesFromFile(*bruteUserFile)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, red.Render(fmt.Sprintf("Error loading user file: %v", err)))
+				return
+			}
+		}
+		if *brutePass != "" {
+			passes = strings.Split(*brutePass, ",")
+		} else if *brutePassFile != "" {
+			passes, err = loadLinesFromFile(*brutePassFile)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, red.Render(fmt.Sprintf("Error loading pass file: %v", err)))
+				return
+			}
+		}
+		onvifPorts := parsePorts(*bruteONVIFPorts)
+		rtspPorts := parsePorts(*bruteRTSPPorts)
+		if *bruteONVIFPorts == "" {
+			onvifPorts = nil
+		}
+		if *bruteRTSPPorts == "" {
+			rtspPorts = nil
+		}
+		bruteCfg = buildBruteConfig("", users, passes,
+			*bruteONVIF && !*bruteRTSP,
+			*bruteRTSP && !*bruteONVIF,
+			*bruteThreads, *bruteTimeout, *bruteDelay,
+			onvifPorts, rtspPorts)
+	}
+
 	total := len(targets)
-	fmt.Fprintln(os.Stderr, cyan.Render(fmt.Sprintf("Loaded %d targets, scanning ports %v with %d workers", total, ports, *threads)))
+	fmt.Fprintln(os.Stderr, cyan.Render(fmt.Sprintf(
+		"Loaded %d targets, scanning ports %v with %d workers", total, ports, *threads)))
+	if *vulnFlag {
+		fmt.Fprintln(os.Stderr, cyan.Render(fmt.Sprintf(
+			"CVE detection enabled — %d module(s) registered", len(modules.All()))))
+	}
+	if bruteCfg != nil {
+		fmt.Fprintln(os.Stderr, cyan.Render(fmt.Sprintf(
+			"Brute-force enabled — ONVIF=%v RTSP=%v threads=%d",
+			bruteCfg.ONVIFEnabled, bruteCfg.RTSPEnabled, bruteCfg.Threads)))
+	}
 
 	var writer OutputWriter
 	if *outputFlag != "" {
@@ -689,7 +1053,6 @@ func main() {
 			return
 		}
 		defer f.Close()
-
 		if *jsonFlag {
 			writer = NewJSONWriter(f)
 		} else {
@@ -704,12 +1067,14 @@ func main() {
 	startTime := time.Now()
 
 	done := startProgressTicker(bar, total, &processed, &found)
-	runWorkers(client, targets, *threads, ports, *retriesFlag, writer, &processed, &found)
+	runWorkers(client, targets, *threads, ports, *retriesFlag, *vulnFlag, bruteCfg, writer, &processed, &found)
 	close(done)
 
+	stderrMu.Lock()
 	fmt.Fprintf(os.Stderr, "\r\033[K  %s %s\n",
 		bar.ViewAs(1.0),
 		faint.Render(fmt.Sprintf("%d/%d | found: %d", total, total, found.Load())))
+	stderrMu.Unlock()
 
 	elapsed := time.Since(startTime)
 	if *outputFlag != "" {
