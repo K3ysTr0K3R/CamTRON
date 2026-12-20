@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -43,36 +45,75 @@ func onvifBrute(ctx context.Context, cfg Config) *Result {
 	if len(responsive) == 0 {
 		return nil
 	}
-	total := len(responsive) * len(cfg.Usernames) * len(cfg.Passwords)
-	completed := 0
 
-	for _, port := range responsive {
-		for _, user := range cfg.Usernames {
-			for _, pass := range cfg.Passwords {
-				if ctx.Err() != nil {
-					return nil
+	threads := cfg.Threads
+	if threads < 1 {
+		threads = 1
+	}
+
+	type job struct {
+		port int
+		user string
+		pass string
+	}
+
+	jobs := make(chan job, threads*2)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var found *Result
+	var stop atomic.Bool
+
+	total := len(responsive) * len(cfg.Usernames) * len(cfg.Passwords)
+	var completed atomic.Int64
+
+	for i := 0; i < threads; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				if stop.Load() || ctx.Err() != nil {
+					completed.Add(1)
+					continue
 				}
-				completed++
-				if cfg.OnProgress != nil {
-					cfg.OnProgress("onvif", completed, total,
-						fmt.Sprintf("%s:%d %s:%s", cfg.Host, port, user, pass))
-				}
-				authBody := fmt.Sprintf(onvifEnvelopeTmpl, onvifBuildAuth(user, pass))
-				status, respBody := onvifProbe(ctx, cfg.Host, port, authBody, cfg.Timeout)
+
+				authBody := fmt.Sprintf(onvifEnvelopeTmpl, onvifBuildAuth(j.user, j.pass))
+				status, respBody := onvifProbe(ctx, cfg.Host, j.port, authBody, cfg.Timeout)
 				if status == 200 && strings.Contains(respBody, "GetDeviceInformationResponse") {
-					return &Result{
-						Protocol: "onvif",
-						Host:     cfg.Host,
-						Port:     port,
-						Username: user,
-						Password: pass,
+					mu.Lock()
+					if found == nil {
+						found = &Result{
+							Protocol: "onvif",
+							Host:     cfg.Host,
+							Port:     j.port,
+							Username: j.user,
+							Password: j.pass,
+						}
 					}
+					mu.Unlock()
+					stop.Store(true)
+				}
+
+				c := completed.Add(1)
+				if cfg.OnProgress != nil {
+					cfg.OnProgress("onvif", int(c), total,
+						fmt.Sprintf("%s:%d %s:%s", cfg.Host, j.port, j.user, j.pass))
 				}
 				if cfg.Delay > 0 {
 					time.Sleep(cfg.Delay)
 				}
 			}
+		}()
+	}
+
+	for _, port := range responsive {
+		for _, user := range cfg.Usernames {
+			for _, pass := range cfg.Passwords {
+				jobs <- job{port, user, pass}
+			}
 		}
 	}
-	return nil
+	close(jobs)
+	wg.Wait()
+
+	return found
 }
