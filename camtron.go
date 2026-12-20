@@ -286,9 +286,6 @@ func expandCIDR(targets []string) []string {
 			out = append(out, hosts...)
 			continue
 		}
-		// Not valid CIDR notation (e.g. a URL like "http://host/path" or a
-		// host with a path component) — keep the target as-is instead of
-		// silently dropping it.
 		out = append(out, t)
 	}
 	return out
